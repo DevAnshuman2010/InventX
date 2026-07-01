@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP32 Dual-Pump Telemetry</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root {
+            --bg-color: #f4f7fa;
+            --card-bg: #ffffff;
+            --primary: #007bff;
+            --text-main: #333333;
+            --text-muted: #6c757d;
+            --danger: #dc3545;
+        }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .container {
+            width: 100%;
+            max-width: 800px;
+        }
+        .card {
+            background-color: var(--card-bg);
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 20px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.05);
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 2px solid var(--bg-color);
+            padding-bottom: 15px;
+            margin-bottom: 15px;
+        }
+        button {
+            background-color: var(--primary);
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:hover { background-color: #0056b3; }
+        .status-badge {
+            font-weight: bold;
+            padding: 6px 12px;
+            border-radius: 20px;
+            background-color: var(--bg-color);
+        }
+        .control-group {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+            margin-top: 15px;
+        }
+        input[type="range"] { flex-grow: 1; }
+        input[type="number"] {
+            width: 70px;
+            padding: 5px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+        }
+        canvas {
+            max-height: 350px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div class="card header">
+        <div>
+            <h2 style="margin:0;">System Dashboard</h2>
+            <span id="bleStatus" style="color: var(--text-muted); font-size: 14px;">Disconnected</span>
+        </div>
+        <button id="connectBtn">Connect to ESP32</button>
+    </div>
+
+    <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+            <h3 style="margin: 0;">IMU Motion Data</h3>
+            <div id="systemState" class="status-badge">State: UNKNOWN</div>
+        </div>
+        <canvas id="motionChart"></canvas>
+    </div>
+
+    <div class="card">
+        <h3 style="margin-top: 0;">Pump Intensities (PWM 0-255)</h3>
+        
+        <div>
+            <label><strong>Pump 1</strong></label>
+            <div class="control-group">
+                <input type="range" id="sliderP1" min="0" max="255" value="150">
+                <input type="number" id="numP1" min="0" max="255" value="150">
+            </div>
+        </div>
+
+        <div style="margin-top: 25px;">
+            <label><strong>Pump 2</strong></label>
+            <div class="control-group">
+                <input type="range" id="sliderP2" min="0" max="255" value="150">
+                <input type="number" id="numP2" min="0" max="255" value="150">
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    // --- BLE Configuration ---
+    const serviceUuid = "19b10000-e8f2-537e-4f6c-d104768a1214";
+    const txUuid = "19b10001-e8f2-537e-4f6c-d104768a1214"; // ESP32 -> Web
+    const rxUuid = "19b10002-e8f2-537e-4f6c-d104768a1214"; // Web -> ESP32
+
+    let bleDevice;
+    let bleServer;
+    let rxCharacteristic;
+
+    // --- State Mapping ---
+    const stateNames = {
+        0: "MONITORING (Waiting for Inactivity)",
+        1: "PUMP 1 ACTIVE",
+        2: "SAFE DELAY 1 (Dead-time)",
+        3: "PUMP 2 ACTIVE",
+        4: "SAFE DELAY 2 (Dead-time)"
+    };
+
+    // --- Chart.js Setup ---
+    const ctx = document.getElementById('motionChart').getContext('2d');
+    const maxDataPoints = 50;
+    const motionChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: Array(maxDataPoints).fill(''),
+            datasets: [
+                {
+                    label: 'Magnitude (m/s²)',
+                    borderColor: '#007bff',
+                    backgroundColor: 'rgba(0, 123, 255, 0.1)',
+                    data: Array(maxDataPoints).fill(9.81),
+                    tension: 0.3,
+                    fill: true
+                },
+                {
+                    label: 'Dynamic Baseline',
+                    borderColor: '#dc3545',
+                    borderDash: [5, 5],
+                    data: Array(maxDataPoints).fill(9.81),
+                    tension: 0.3,
+                    fill: false
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            animation: false, // Turn off animation for better real-time performance
+            scales: {
+                y: { min: 5, max: 20 },
+                x: { display: false }
+            }
+        }
+    });
+
+    // --- UI Elements ---
+    const connectBtn = document.getElementById('connectBtn');
+    const bleStatus = document.getElementById('bleStatus');
+    const systemStateEl = document.getElementById('systemState');
+    
+    const sliderP1 = document.getElementById('sliderP1');
+    const numP1 = document.getElementById('numP1');
+    const sliderP2 = document.getElementById('sliderP2');
+    const numP2 = document.getElementById('numP2');
+
+    // --- Sync Inputs & Send BLE Commands ---
+    function setupControls(slider, numInput, pumpId) {
+        const updateVal = (val) => {
+            slider.value = val;
+            numInput.value = val;
+            sendPumpCommand(pumpId, val);
+        };
+        slider.addEventListener('input', (e) => updateVal(e.target.value));
+        numInput.addEventListener('change', (e) => updateVal(e.target.value));
+    }
+
+    setupControls(sliderP1, numP1, 1);
+    setupControls(sliderP2, numP2, 2);
+
+    async function sendPumpCommand(pumpId, intensity) {
+        if (!rxCharacteristic) return;
+        try {
+            const command = `${pumpId}:${intensity}`;
+            const encoder = new TextEncoder();
+            await rxCharacteristic.writeValue(encoder.encode(command));
+            console.log(`Sent: ${command}`);
+        } catch (error) {
+            console.error("Write error:", error);
+        }
+    }
+
+    // --- Web Bluetooth Connection Flow ---
+    connectBtn.addEventListener('click', async () => {
+        try {
+            bleStatus.innerText = "Requesting device...";
+            // 1. Request device matching our Service UUID
+            bleDevice = await navigator.bluetooth.requestDevice({
+                filters: [{ services: [serviceUuid] }]
+            });
+
+            // Handle accidental disconnects gracefully
+            bleDevice.addEventListener('gattserverdisconnected', () => {
+                bleStatus.innerText = "Disconnected";
+                bleStatus.style.color = "var(--text-muted)";
+                connectBtn.innerText = "Reconnect";
+                rxCharacteristic = null;
+            });
+
+            // 2. Connect to GATT server
+            bleStatus.innerText = "Connecting...";
+            bleServer = await bleDevice.gatt.connect();
+
+            // 3. Get Service
+            const service = await bleServer.getPrimaryService(serviceUuid);
+
+            // 4. Get RX Characteristic (For writing)
+            rxCharacteristic = await service.getCharacteristic(rxUuid);
+
+            // 5. Get TX Characteristic (For receiving)
+            const txCharacteristic = await service.getCharacteristic(txUuid);
+            
+            // 6. Start Notifications
+            await txCharacteristic.startNotifications();
+            txCharacteristic.addEventListener('characteristicvaluechanged', handleTelemetry);
+
+            bleStatus.innerText = `Connected to ${bleDevice.name}`;
+            bleStatus.style.color = "#28a745";
+            connectBtn.innerText = "Connected";
+
+        } catch (error) {
+            console.error("Connection failed:", error);
+            bleStatus.innerText = "Connection failed";
+        }
+    });
+
+    // --- Handle Incoming Telemetry ---
+    function handleTelemetry(event) {
+        const decoder = new TextDecoder();
+        const value = decoder.decode(event.target.value);
+        // Payload format: "Accel,Baseline,State"
+        const [accel, baseline, stateStr] = value.split(',');
+
+        if(accel && baseline && stateStr) {
+            updateChart(parseFloat(accel), parseFloat(baseline));
+            
+            const stateCode = parseInt(stateStr);
+            systemStateEl.innerText = `State: ${stateNames[stateCode]}`;
+            
+            // Highlight color based on state
+            if (stateCode === 1 || stateCode === 3) {
+                systemStateEl.style.backgroundColor = "rgba(40, 167, 69, 0.2)"; // Greenish for Active
+            } else if (stateCode === 2 || stateCode === 4) {
+                systemStateEl.style.backgroundColor = "rgba(220, 53, 69, 0.2)"; // Reddish for Safe Delay
+            } else {
+                systemStateEl.style.backgroundColor = "var(--bg-color)"; // Default
+            }
+        }
+    }
+
+    function updateChart(accel, baseline) {
+        // Shift data arrays
+        motionChart.data.datasets[0].data.shift();
+        motionChart.data.datasets[0].data.push(accel);
+        
+        motionChart.data.datasets[1].data.shift();
+        motionChart.data.datasets[1].data.push(baseline);
+        
+        motionChart.update();
+    }
+</script>
+</body>
+</html>
